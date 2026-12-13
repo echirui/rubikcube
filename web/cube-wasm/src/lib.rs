@@ -5,7 +5,7 @@ mod solver;
 
 use algorithms::build_all_algorithms;
 use cube::{CubeMove, CubeState, Face, TurnAmount, WhiteBottomMapper};
-use gan_crypto::{extract_mac_from_mfg, GanProtocolSession};
+use gan_crypto::{extract_mac_from_mfg, DecodeResult, GanDecodedEvent, GanProtocolSession};
 use solver::{
     analyze_cfop, check_white_bottom_progress, detect_live_cfop, plan_cfop_guide,
     TimestampedMoveInput,
@@ -143,6 +143,8 @@ pub fn extract_mac_from_manufacturer_data(bytes: &[u8], has_cic_prefix: bool) ->
 #[wasm_bindgen]
 pub struct WasmGanSession {
     inner: GanProtocolSession,
+    last_gyro: [f64; 4],
+    pending_result: Option<DecodeResult>,
 }
 
 #[wasm_bindgen]
@@ -151,13 +153,64 @@ impl WasmGanSession {
     pub fn new(mac: &str, generation: &str, is_moyu: bool) -> Result<WasmGanSession, JsValue> {
         let inner = GanProtocolSession::new(mac, generation, is_moyu)
             .map_err(|e| JsValue::from_str(&e))?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            last_gyro: [0.0, 0.0, 0.0, 1.0],
+            pending_result: None,
+        })
     }
 
     pub fn encrypt_command(&mut self, command: &str) -> Result<Vec<u8>, JsValue> {
         self.inner
             .create_encrypted_command(command)
             .map_err(|e| JsValue::from_str(&e))
+    }
+
+    /// Zero-allocation fast path for 60Hz BLE notifications:
+    /// - returns 0: unrecognized / ignored packet (0 JS allocations)
+    /// - returns 1: pure GYRO packet stored in `gyro_x/y/z/w()` (0 JS allocations!)
+    /// - returns 2: non-gyro event(s) or outbound commands ready via `take_decoded_result()`
+    pub fn decode_packet_fast(&mut self, encrypted: &[u8], timestamp_ms: f64) -> Result<u8, JsValue> {
+        let res = self
+            .inner
+            .decode_packet(encrypted, timestamp_ms.round() as i64)
+            .map_err(|e| JsValue::from_str(&e))?;
+
+        if res.outbound_commands.is_empty() && res.events.is_empty() {
+            return Ok(0);
+        }
+        if res.outbound_commands.is_empty() && res.events.len() == 1 {
+            if let GanDecodedEvent::Gyro { x, y, z, w, .. } = res.events[0] {
+                self.last_gyro = [x, y, z, w];
+                return Ok(1);
+            }
+        }
+        self.pending_result = Some(res);
+        Ok(2)
+    }
+
+    pub fn gyro_x(&self) -> f64 {
+        self.last_gyro[0]
+    }
+
+    pub fn gyro_y(&self) -> f64 {
+        self.last_gyro[1]
+    }
+
+    pub fn gyro_z(&self) -> f64 {
+        self.last_gyro[2]
+    }
+
+    pub fn gyro_w(&self) -> f64 {
+        self.last_gyro[3]
+    }
+
+    pub fn take_decoded_result(&mut self) -> Result<JsValue, JsValue> {
+        match self.pending_result.take() {
+            Some(res) => serde_wasm_bindgen::to_value(&res)
+                .map_err(|e| JsValue::from_str(&e.to_string())),
+            None => Ok(JsValue::NULL),
+        }
     }
 
     pub fn decode_packet(&mut self, encrypted: &[u8], timestamp_ms: f64) -> Result<JsValue, JsValue> {

@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState, type CSSProperties } from 'react';
 import { AlertTriangle, CheckCircle2, RefreshCw } from 'lucide-react';
 import {
   GAN_FACE_COLOR_HEX,
@@ -10,7 +10,88 @@ import {
   type FaceSymbol,
   type ScrambleTrackerState,
 } from '../wasm/cubeEngine';
-import { formatTimePrecise, type SolveRecord } from '../store/storage';
+import { formatTime, formatTimePrecise, type SolveRecord } from '../store/storage';
+
+// MARK: - Zero-Re-render 60fps Live Stopwatch
+
+interface LiveStopwatchProps {
+  mode: 'idle' | 'inspection' | 'solving' | 'finished';
+  startPerfMs: number | null;
+  staticMs: number;
+  precise?: boolean;
+  className?: string;
+  style?: CSSProperties;
+}
+
+export function LiveStopwatch({
+  mode,
+  startPerfMs,
+  staticMs,
+  precise = false,
+  className = 'timer-digits',
+  style,
+}: LiveStopwatchProps) {
+  const elRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const el = elRef.current;
+    if (!el) return;
+
+    if ((mode !== 'solving' && mode !== 'inspection') || startPerfMs === null) {
+      el.textContent = mode === 'idle' ? (precise ? formatTimePrecise(0) : '0.00') : formatTimePrecise(staticMs);
+      return;
+    }
+
+    let rafId = 0;
+    const tick = () => {
+      if (document.hidden) {
+        rafId = 0;
+        return;
+      }
+      const elapsed = Math.max(0, performance.now() - startPerfMs);
+      if (mode === 'inspection') {
+        const sec = elapsed / 1000;
+        el.textContent = `${sec.toFixed(1)}s`;
+        el.style.color = sec > 15 ? '#ef4444' : '#f59e0b';
+      } else {
+        el.textContent = precise ? formatTimePrecise(Math.round(elapsed)) : formatTime(Math.round(elapsed));
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+
+    const onVis = () => {
+      if (!document.hidden && rafId === 0) {
+        rafId = requestAnimationFrame(tick);
+      }
+    };
+    document.addEventListener('visibilitychange', onVis);
+    rafId = requestAnimationFrame(tick);
+
+    return () => {
+      cancelAnimationFrame(rafId);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [mode, startPerfMs, staticMs, precise]);
+
+  const initialText =
+    mode === 'idle'
+      ? precise
+        ? formatTimePrecise(0)
+        : '0.00'
+      : mode === 'inspection'
+        ? '0.0s'
+        : mode === 'solving'
+          ? precise
+            ? formatTimePrecise(staticMs)
+            : formatTime(staticMs)
+          : formatTimePrecise(staticMs);
+
+  return (
+    <div ref={elRef} className={className} style={style}>
+      {initialText}
+    </div>
+  );
+}
 
 // MARK: - Move Tracker Bar (Scramble & Drill & Guide)
 

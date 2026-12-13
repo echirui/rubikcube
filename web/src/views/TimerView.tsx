@@ -1,6 +1,6 @@
 import { Crosshair, Play, RotateCcw, RefreshCw, Shuffle, Sparkles, Crown } from 'lucide-react';
 import { Cube3D, type CubeMoveAnimation } from '../components/Cube3D';
-import { CfopBreakdownCard, MoveTrackerBar, VirtualMovePad } from '../components/SharedWidgets';
+import { CfopBreakdownCard, LiveStopwatch, MoveTrackerBar, VirtualMovePad } from '../components/SharedWidgets';
 import type { BluetoothSnapshot } from '../bluetooth/ganWebBluetooth';
 import {
   GAN_FACE_JP_COLOR,
@@ -36,7 +36,8 @@ interface TimerViewProps {
   phase: TimerPhase;
   tracker: ScrambleTrackerState;
   elapsedMs: number;
-  inspectionSec: number;
+  solveStartPerfMs: number | null;
+  inspectionStartPerfMs: number | null;
   liveMoves: TimestampedMove[];
   liveCfop: LiveCfopStatus;
   solves: SolveRecord[];
@@ -64,7 +65,8 @@ export function TimerView(props: TimerViewProps) {
     phase,
     tracker,
     elapsedMs,
-    inspectionSec,
+    solveStartPerfMs,
+    inspectionStartPerfMs,
     liveMoves,
     liveCfop,
     solves,
@@ -95,25 +97,24 @@ export function TimerView(props: TimerViewProps) {
           ? '計測中'
           : '完成！';
 
-  const timerText =
-    phase === 'scrambling'
-      ? '0.00'
-      : phase === 'inspection'
-        ? `${inspectionSec.toFixed(1)}s`
-        : phase === 'solving'
-          ? formatTime(elapsedMs)
-          : formatTimePrecise(elapsedMs);
-
   const timerColor =
     phase === 'scrambling'
       ? 'var(--text-muted)'
       : phase === 'inspection'
-        ? inspectionSec > 15
-          ? '#ef4444'
-          : '#f59e0b'
+        ? '#f59e0b'
         : phase === 'finished'
           ? '#22c55e'
           : 'var(--text-primary)';
+
+  const stopwatchMode =
+    phase === 'scrambling'
+      ? 'idle'
+      : phase === 'inspection'
+        ? 'inspection'
+        : phase === 'solving'
+          ? 'solving'
+          : 'finished';
+  const stopwatchStart = phase === 'inspection' ? inspectionStartPerfMs : solveStartPerfMs;
 
   const moveCount = liveMoves.length > 0 ? simplify_moves(liveMoves.map((m) => m.moveStr).join(' ')).length : 0;
   const liveTps = elapsedMs > 50 ? moveCount / (elapsedMs / 1000) : 0;
@@ -158,9 +159,12 @@ export function TimerView(props: TimerViewProps) {
               )}
             </div>
 
-            <div className="timer-digits" style={{ color: timerColor }}>
-              {timerText}
-            </div>
+            <LiveStopwatch
+              mode={stopwatchMode}
+              startPerfMs={stopwatchStart}
+              staticMs={elapsedMs}
+              style={{ color: timerColor }}
+            />
 
             <div className="row" style={{ justifyContent: 'center', gap: 28 }}>
               <div style={{ textAlign: 'center' }}>

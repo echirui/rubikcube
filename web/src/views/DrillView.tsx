@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import { Dices, RotateCcw } from 'lucide-react';
 import { Cube3D, type CubeMoveAnimation } from '../components/Cube3D';
-import { MoveTrackerBar, TopLayerDiagram, VirtualMovePad } from '../components/SharedWidgets';
+import { LiveStopwatch, MoveTrackerBar, TopLayerDiagram, VirtualMovePad } from '../components/SharedWidgets';
 import type { BluetoothSnapshot } from '../bluetooth/ganWebBluetooth';
 import type { AlgorithmInfo, ScrambleTrackerState } from '../wasm/cubeEngine';
 import { formatTime, formatTimePrecise, type DrillAttempt } from '../store/storage';
@@ -21,6 +21,7 @@ interface DrillViewProps {
   setupTracker: ScrambleTrackerState | null;
   execTracker: ScrambleTrackerState;
   elapsedMs: number;
+  drillStartPerfMs: number | null;
   mistakes: number;
   autoRandom: boolean;
   onAutoRandomChange: (v: boolean) => void;
@@ -48,6 +49,7 @@ export function DrillView(props: DrillViewProps) {
     setupTracker,
     execTracker,
     elapsedMs,
+    drillStartPerfMs,
     mistakes,
     autoRandom,
     onAutoRandomChange,
@@ -229,12 +231,19 @@ export function DrillView(props: DrillViewProps) {
 
           <div className="split-2">
             <section className="card" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-              <div
-                className="timer-digits"
+              <LiveStopwatch
+                mode={
+                  phase === 'executing'
+                    ? 'solving'
+                    : phase === 'completed'
+                      ? 'finished'
+                      : 'idle'
+                }
+                startPerfMs={drillStartPerfMs}
+                staticMs={elapsedMs}
+                precise
                 style={{ fontSize: 54, color: phase === 'completed' ? '#22c55e' : 'var(--text-primary)' }}
-              >
-                {formatTimePrecise(elapsedMs)}
-              </div>
+              />
 
               <div className="row" style={{ justifyContent: 'space-around' }}>
                 <div style={{ textAlign: 'center' }}>

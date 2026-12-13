@@ -522,6 +522,8 @@ dialog.app-dialog::backdrop {
   color: inherit;
   cursor: pointer;
   text-align: start;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 74px;
 }
 
 .alg-row:hover {

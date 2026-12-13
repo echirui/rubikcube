@@ -77,9 +77,17 @@ function saveMacForDevice(deviceId: string, mac: string) {
   localStorage.setItem(SAVED_MACS_KEY, JSON.stringify(map));
 }
 
+export interface CubeMoveAnimation {
+  move: string;
+  beforeFacelets: string;
+  afterFacelets: string;
+  id: number;
+}
+
 type SnapshotListener = (snap: BluetoothSnapshot) => void;
 type EventListener = (event: GanEvent) => void;
 type GyroListener = (q: GanQuaternion) => void;
+type MoveAnimListener = (anim: CubeMoveAnimation) => void;
 
 export type MacPromptCallback = (deviceName: string, initialValue: string) => Promise<string | null>;
 
@@ -93,6 +101,7 @@ export class GanWebBluetoothDriver {
   private snapListeners = new Set<SnapshotListener>();
   private eventListeners = new Set<EventListener>();
   private gyroListeners = new Set<GyroListener>();
+  private moveAnimListeners = new Set<MoveAnimListener>();
   public latestGyro: GanQuaternion = { x: 0, y: 0, z: 0, w: 1 };
 
   private device: BluetoothDevice | null = null;
@@ -139,6 +148,15 @@ export class GanWebBluetoothDriver {
   subscribeGyro(fn: GyroListener): () => void {
     this.gyroListeners.add(fn);
     return () => this.gyroListeners.delete(fn);
+  }
+
+  subscribeMoveAnimation(fn: MoveAnimListener): () => void {
+    this.moveAnimListeners.add(fn);
+    return () => this.moveAnimListeners.delete(fn);
+  }
+
+  emitMoveAnimation(anim: CubeMoveAnimation) {
+    for (const l of this.moveAnimListeners) l(anim);
   }
 
   private update(patch: Partial<BluetoothSnapshot>) {
@@ -504,9 +522,27 @@ export class GanWebBluetoothDriver {
     const ts = performance.now();
 
     try {
-      const res = this.wasmSession.decode_packet(raw, ts) as DecodeResult;
+      // Zero-allocation fast path for 60Hz GYRO & unrecognized packets!
+      const kind = this.wasmSession.decode_packet_fast(raw, ts);
 
-      if (res.events.length === 0) {
+      if (kind === 1) {
+        this.unrecognizedCount = 0;
+        if (this.snapshot.error?.includes('暗号復号に失敗')) {
+          this.update({ error: null });
+        }
+        const q = this.latestGyro;
+        q.x = this.wasmSession.gyro_x();
+        q.y = this.wasmSession.gyro_y();
+        q.z = this.wasmSession.gyro_z();
+        q.w = this.wasmSession.gyro_w();
+        if (!this.snapshot.gyroActive) {
+          this.update({ gyroActive: true });
+        }
+        for (const gl of this.gyroListeners) gl(q);
+        return;
+      }
+
+      if (kind === 0) {
         this.unrecognizedCount++;
         if (this.unrecognizedCount === 20) {
           const msg =
@@ -514,11 +550,15 @@ export class GanWebBluetoothDriver {
           this.update({ error: msg });
           this.log(`⚠️ ${msg}`);
         }
-      } else {
-        this.unrecognizedCount = 0;
-        if (this.snapshot.error?.includes('暗号復号に失敗')) {
-          this.update({ error: null });
-        }
+        return;
+      }
+
+      const res = this.wasmSession.take_decoded_result() as DecodeResult | null;
+      if (!res) return;
+
+      this.unrecognizedCount = 0;
+      if (this.snapshot.error?.includes('暗号復号に失敗')) {
+        this.update({ error: null });
       }
 
       for (const cmdBytes of res.outboundCommands) {
@@ -527,8 +567,11 @@ export class GanWebBluetoothDriver {
 
       for (const ev of res.events) {
         if (ev.type === 'GYRO') {
-          const q = { x: ev.x, y: ev.y, z: ev.z, w: ev.w };
-          this.latestGyro = q;
+          const q = this.latestGyro;
+          q.x = ev.x;
+          q.y = ev.y;
+          q.z = ev.z;
+          q.w = ev.w;
           if (!this.snapshot.gyroActive) {
             this.update({ gyroActive: true });
           }

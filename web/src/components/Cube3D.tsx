@@ -1,18 +1,17 @@
 import { useEffect, useRef } from 'react';
 import * as THREE from 'three';
-import { ganBluetooth, type GanQuaternion } from '../bluetooth/ganWebBluetooth';
+import {
+  ganBluetooth,
+  type CubeMoveAnimation,
+  type GanQuaternion,
+} from '../bluetooth/ganWebBluetooth';
 import { GAN_FACE_COLOR_HEX, type FaceSymbol } from '../wasm/cubeEngine';
 
-export interface CubeMoveAnimation {
-  move: string;
-  beforeFacelets: string;
-  afterFacelets: string;
-  id: number;
-}
+export type { CubeMoveAnimation };
 
 interface Cube3DProps {
   facelets: string;
-  lastAnimatedMove: CubeMoveAnimation | null;
+  lastAnimatedMove?: CubeMoveAnimation | null;
   gyroEnabled: boolean;
   calibrationTrigger: number;
   height?: number;
@@ -23,7 +22,7 @@ interface CubieRecord {
   gy: number;
   gz: number;
   group: THREE.Group;
-  stickers: Partial<Record<FaceSymbol, THREE.MeshStandardMaterial>>;
+  stickers: Partial<Record<FaceSymbol, THREE.Mesh>>;
 }
 
 function toThreeQuat(q: GanQuaternion): THREE.Quaternion {
@@ -107,7 +106,11 @@ export function Cube3D({
     camera.position.set(4.6, 3.8, 5.4);
     camera.lookAt(0, 0, 0);
 
-    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+    const renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      alpha: true,
+      powerPreference: 'high-performance',
+    });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.setSize(width, height);
     renderer.domElement.style.display = 'block';
@@ -141,6 +144,16 @@ export function Cube3D({
     const stickerGeo = new THREE.PlaneGeometry(0.83, 0.83);
     const offset = 0.481;
 
+    // Share 6 pooled MeshStandardMaterial instances (1 per face color) instead of 54 individual materials
+    const sharedStickerMats: Record<FaceSymbol, THREE.MeshStandardMaterial> = {
+      U: new THREE.MeshStandardMaterial({ color: GAN_FACE_COLOR_HEX.U, roughness: 0.24, metalness: 0.04 }),
+      R: new THREE.MeshStandardMaterial({ color: GAN_FACE_COLOR_HEX.R, roughness: 0.24, metalness: 0.04 }),
+      F: new THREE.MeshStandardMaterial({ color: GAN_FACE_COLOR_HEX.F, roughness: 0.24, metalness: 0.04 }),
+      D: new THREE.MeshStandardMaterial({ color: GAN_FACE_COLOR_HEX.D, roughness: 0.24, metalness: 0.04 }),
+      L: new THREE.MeshStandardMaterial({ color: GAN_FACE_COLOR_HEX.L, roughness: 0.24, metalness: 0.04 }),
+      B: new THREE.MeshStandardMaterial({ color: GAN_FACE_COLOR_HEX.B, roughness: 0.24, metalness: 0.04 }),
+    };
+
     const cubies: CubieRecord[] = [];
     for (let gx = -1; gx <= 1; gx++) {
       for (let gy = -1; gy <= 1; gy++) {
@@ -149,18 +162,13 @@ export function Cube3D({
           group.position.set(gx * spacing, gy * spacing, gz * spacing);
           group.add(new THREE.Mesh(bodyGeo, bodyMat));
 
-          const stickers: Partial<Record<FaceSymbol, THREE.MeshStandardMaterial>> = {};
+          const stickers: Partial<Record<FaceSymbol, THREE.Mesh>> = {};
           const addSticker = (face: FaceSymbol, pos: [number, number, number], rot: [number, number, number]) => {
-            const mat = new THREE.MeshStandardMaterial({
-              color: 0xffffff,
-              roughness: 0.24,
-              metalness: 0.04,
-            });
-            const mesh = new THREE.Mesh(stickerGeo, mat);
+            const mesh = new THREE.Mesh(stickerGeo, sharedStickerMats[face]);
             mesh.position.set(...pos);
             mesh.rotation.set(...rot);
             group.add(mesh);
-            stickers[face] = mat;
+            stickers[face] = mesh;
           };
 
           if (gy === 1) addSticker('U', [0, offset, 0], [-Math.PI / 2, 0, 0]);
@@ -180,10 +188,11 @@ export function Cube3D({
       if (fStr.length !== 54) return;
       for (const c of cubies) {
         const setMat = (face: FaceSymbol, idx: number) => {
-          const mat = c.stickers[face];
+          const mesh = c.stickers[face];
           const ch = fStr[idx] as FaceSymbol;
-          if (mat && GAN_FACE_COLOR_HEX[ch]) {
-            mat.color.set(GAN_FACE_COLOR_HEX[ch]);
+          const targetMat = sharedStickerMats[ch];
+          if (mesh && targetMat && mesh.material !== targetMat) {
+            mesh.material = targetMat;
           }
         };
         if (c.stickers.U) setMat('U', 0 + (c.gz + 1) * 3 + (c.gx + 1));
@@ -255,6 +264,15 @@ export function Cube3D({
       stateRef.current.targetGyro.copy(toThreeQuat(q));
     });
 
+    // Direct BLE -> Three.js move animation bus (bypasses React reconciliation latency!)
+    const unsubMoveAnim = ganBluetooth.subscribeMoveAnimation((req) => {
+      if (req.id !== stateRef.current.lastMoveId) {
+        stateRef.current.lastMoveId = req.id;
+        stateRef.current.facelets = req.afterFacelets;
+        startAnim(req);
+      }
+    });
+
     // Pointer orbit when gyro is off
     const dom = renderer.domElement;
     const onPointerDown = (e: PointerEvent) => {
@@ -288,8 +306,13 @@ export function Cube3D({
     resizeObs.observe(container);
 
     let rafId = 0;
+    let paused = document.hidden;
     const targetQuat = new THREE.Quaternion();
     const renderLoop = (now: number) => {
+      if (paused) {
+        rafId = 0;
+        return;
+      }
       rafId = requestAnimationFrame(renderLoop);
 
       // Update face turn animation
@@ -314,11 +337,24 @@ export function Cube3D({
 
       renderer.render(scene, camera);
     };
-    rafId = requestAnimationFrame(renderLoop);
+
+    const onVisibilityChange = () => {
+      paused = document.hidden;
+      if (!paused && rafId === 0) {
+        rafId = requestAnimationFrame(renderLoop);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    if (!paused) {
+      rafId = requestAnimationFrame(renderLoop);
+    }
 
     return () => {
+      paused = true;
       cancelAnimationFrame(rafId);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       unsubGyro();
+      unsubMoveAnim();
       resizeObs.disconnect();
       dom.removeEventListener('pointerdown', onPointerDown);
       dom.removeEventListener('pointermove', onPointerMove);
@@ -327,6 +363,9 @@ export function Cube3D({
       bodyGeo.dispose();
       bodyMat.dispose();
       stickerGeo.dispose();
+      for (const mat of Object.values(sharedStickerMats)) {
+        mat.dispose();
+      }
       renderer.dispose();
     };
   }, [height]);

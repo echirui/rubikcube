@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import {
   Bluetooth,
   Box,
@@ -7,8 +7,7 @@ import {
   Grid3x3,
   Timer,
 } from 'lucide-react';
-import { ganBluetooth, type BluetoothSnapshot, type GanEvent } from './bluetooth/ganWebBluetooth';
-import type { CubeMoveAnimation } from './components/Cube3D';
+import { ganBluetooth, type BluetoothSnapshot, type CubeMoveAnimation, type GanEvent } from './bluetooth/ganWebBluetooth';
 import { MacAddressDialog } from './components/SharedWidgets';
 import {
   advanceTracker,
@@ -19,7 +18,6 @@ import {
   detectLiveCfop,
   ensureCubeWasm,
   generate_scramble,
-  invertMove,
   is_solved,
   isTrackerCompleted,
   listAlgorithms,
@@ -44,10 +42,12 @@ import {
   type SolveRecord,
 } from './store/storage';
 import { TimerView, type TimerPhase } from './views/TimerView';
-import { GuideView } from './views/GuideView';
-import { DrillView, type DrillMode, type DrillPhase } from './views/DrillView';
-import { StatsView } from './views/StatsView';
-import { DeviceView } from './views/DeviceView';
+import type { DrillMode, DrillPhase } from './views/DrillView';
+
+const GuideView = lazy(() => import('./views/GuideView').then((m) => ({ default: m.GuideView })));
+const DrillView = lazy(() => import('./views/DrillView').then((m) => ({ default: m.DrillView })));
+const StatsView = lazy(() => import('./views/StatsView').then((m) => ({ default: m.StatsView })));
+const DeviceView = lazy(() => import('./views/DeviceView').then((m) => ({ default: m.DeviceView })));
 
 type TabId = 'timer' | 'guide' | 'drills' | 'stats' | 'device';
 
@@ -106,14 +106,14 @@ function StudioShell() {
     createTracker(generate_scramble(20), solved_facelets()),
   );
   const [elapsedMs, setElapsedMs] = useState(0);
-  const [inspectionSec, setInspectionSec] = useState(0);
+  const [solveStartPerfMs, setSolveStartPerfMs] = useState<number | null>(null);
+  const [inspectionStartPerfMs, setInspectionStartPerfMs] = useState<number | null>(null);
   const [liveMoves, setLiveMoves] = useState<TimestampedMove[]>([]);
   const [liveCfop, setLiveCfop] = useState<LiveCfopStatus>({ stage: 'Cross', crossFace: 'U', f2lPairs: 0 });
   const [lastSolve, setLastSolve] = useState<SolveRecord | null>(() => loadSolves()[0] ?? null);
   const [isNewPb, setIsNewPb] = useState(false);
 
   const solveStartRef = useRef<number | null>(null);
-  const inspectionStartRef = useRef<number | null>(null);
   const solveInitialFaceletsRef = useRef<string>(solved_facelets());
 
   // Guide Mode State
@@ -135,6 +135,7 @@ function StudioShell() {
     createTracker(algorithms[0].moves, solved_facelets()),
   );
   const [drillElapsedMs, setDrillElapsedMs] = useState(0);
+  const [drillStartPerfMs, setDrillStartPerfMs] = useState<number | null>(null);
   const [drillMistakes, setDrillMistakes] = useState(0);
   const [drillAutoRandom, setDrillAutoRandom] = useState(false);
   const drillStartRef = useRef<number | null>(null);
@@ -195,29 +196,8 @@ function StudioShell() {
     drillAutoRandom,
   };
 
-  // Subscribe to Bluetooth snapshot
+  // Subscribe to Bluetooth snapshot (60fps stopwatch is now isolated in <LiveStopwatch />!)
   useEffect(() => ganBluetooth.subscribeSnapshot(setBt), []);
-
-  // 60fps Stopwatch Loop (only runs when inspecting / solving / executing drill)
-  useEffect(() => {
-    const active = timerPhase === 'solving' || timerPhase === 'inspection' || drillPhase === 'executing';
-    if (!active) return;
-    let raf = 0;
-    const tick = () => {
-      const now = performance.now();
-      if (timerPhase === 'solving' && solveStartRef.current !== null) {
-        setElapsedMs(Math.round(now - solveStartRef.current));
-      } else if (timerPhase === 'inspection' && inspectionStartRef.current !== null) {
-        setInspectionSec((now - inspectionStartRef.current) / 1000);
-      }
-      if (drillPhase === 'executing' && drillStartRef.current !== null) {
-        setDrillElapsedMs(Math.round(now - drillStartRef.current));
-      }
-      raf = requestAnimationFrame(tick);
-    };
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
-  }, [timerPhase, drillPhase]);
 
   const recomputeGuide = useCallback((ganFacelets: string, yRot: number) => {
     const plan = planCfopGuide(ganFacelets, yRot);
@@ -240,6 +220,7 @@ function StudioShell() {
 
   const resetDrillFor = useCallback((alg: AlgorithmInfo, mode: DrillMode, curFacelets: string) => {
     drillStartRef.current = null;
+    setDrillStartPerfMs(null);
     setDrillElapsedMs(0);
     latestRef.current.drillMistakes = 0;
     setDrillMistakes(0);
@@ -275,12 +256,15 @@ function StudioShell() {
       setFacelets(nextFacelets);
 
       animCounterRef.current += 1;
-      setLastAnimatedMove({
+      const moveAnim: CubeMoveAnimation = {
         move: ganMove,
         beforeFacelets,
         afterFacelets: nextFacelets,
         id: animCounterRef.current,
-      });
+      };
+      // Direct BLE -> Three.js animation dispatch (bypasses React reconciler latency!)
+      ganBluetooth.emitMoveAnimation(moveAnim);
+      setLastAnimatedMove(moveAnim);
 
       const nextLiveCfop = detectLiveCfop(nextFacelets, cur.liveCfop.crossFace);
       cur.liveCfop = nextLiveCfop;
@@ -294,13 +278,15 @@ function StudioShell() {
           if (isTrackerCompleted(nextTracker)) {
             cur.timerPhase = 'inspection';
             setTimerPhase('inspection');
-            inspectionStartRef.current = performance.now();
-            setInspectionSec(0);
+            setInspectionStartPerfMs(performance.now());
+            setSolveStartPerfMs(null);
             solveInitialFaceletsRef.current = nextFacelets;
           }
         } else if (cur.timerPhase === 'inspection') {
           const now = performance.now();
           solveStartRef.current = now;
+          setSolveStartPerfMs(now);
+          setInspectionStartPerfMs(null);
           solveInitialFaceletsRef.current = beforeFacelets;
           const initialMoves: TimestampedMove[] = [{ moveStr: ganMove, timestampMs: 0 }];
           cur.liveMoves = initialMoves;
@@ -374,6 +360,8 @@ function StudioShell() {
       }
 
       function finishSolve(finalMs: number, moves: TimestampedMove[], scramble: string[]) {
+        solveStartRef.current = null;
+        setSolveStartPerfMs(null);
         setElapsedMs(finalMs);
         cur.timerPhase = 'finished';
         setTimerPhase('finished');
@@ -420,7 +408,9 @@ function StudioShell() {
               setSelectedAlg(nextAlg);
             }
             const freshTracker = createTracker(nextAlg.moves, prevFacelets);
-            drillStartRef.current = performance.now();
+            const startNow = performance.now();
+            drillStartRef.current = startNow;
+            setDrillStartPerfMs(startNow);
             setDrillElapsedMs(0);
             const tAfter = advanceTracker(freshTracker, mv);
             const mistake = tAfter.divergenceStack.length > 0 ? 1 : 0;
@@ -440,6 +430,7 @@ function StudioShell() {
         if (cur.drillPhase === 'ready') {
           startTs = performance.now();
           drillStartRef.current = startTs;
+          setDrillStartPerfMs(startTs);
           setDrillElapsedMs(0);
           mistakes = 0;
           cur.drillMistakes = 0;
@@ -468,6 +459,8 @@ function StudioShell() {
       }
 
       function completeDrill(alg: AlgorithmInfo, durMs: number, mistakes: number) {
+        drillStartRef.current = null;
+        setDrillStartPerfMs(null);
         setDrillElapsedMs(durMs);
         cur.drillPhase = 'completed';
         setDrillPhase('completed');
@@ -554,17 +547,17 @@ function StudioShell() {
     setTimerTracker(createTracker(moves, latestRef.current.facelets));
     setTimerPhase('scrambling');
     setElapsedMs(0);
-    setInspectionSec(0);
+    setSolveStartPerfMs(null);
+    setInspectionStartPerfMs(null);
     setLiveMoves([]);
     solveStartRef.current = null;
-    inspectionStartRef.current = null;
     setIsNewPb(false);
   }, []);
 
   const handleSkipScramble = useCallback(() => {
     setTimerPhase('inspection');
-    inspectionStartRef.current = performance.now();
-    setInspectionSec(0);
+    setInspectionStartPerfMs(performance.now());
+    setSolveStartPerfMs(null);
     setElapsedMs(0);
     setLiveMoves([]);
     solveInitialFaceletsRef.current = latestRef.current.facelets;
@@ -574,6 +567,7 @@ function StudioShell() {
     if (bt.connected) return;
     const moves = latestRef.current.timerTracker.targetMoves;
     const scrambled = apply_moves(solved_facelets(), moves.join(' '));
+    latestRef.current.facelets = scrambled;
     setFacelets(scrambled);
     setTimerTracker({
       ...latestRef.current.timerTracker,
@@ -583,8 +577,8 @@ function StudioShell() {
       targetFacelets: scrambled,
     });
     setTimerPhase('inspection');
-    inspectionStartRef.current = performance.now();
-    setInspectionSec(0);
+    setInspectionStartPerfMs(performance.now());
+    setSolveStartPerfMs(null);
     solveInitialFaceletsRef.current = scrambled;
     setLiveCfop(detectLiveCfop(scrambled));
   }, [bt.connected]);
@@ -755,7 +749,8 @@ function StudioShell() {
             phase={timerPhase}
             tracker={timerTracker}
             elapsedMs={elapsedMs}
-            inspectionSec={inspectionSec}
+            solveStartPerfMs={solveStartPerfMs}
+            inspectionStartPerfMs={inspectionStartPerfMs}
             liveMoves={liveMoves}
             liveCfop={liveCfop}
             solves={solves}
@@ -769,129 +764,133 @@ function StudioShell() {
           />
         )}
 
-        {tab === 'guide' && (
-          <GuideView
-            facelets={facelets}
-            lastAnimatedMove={lastAnimatedMove}
-            bt={bt}
-            gyroEnabled={gyroEnabled}
-            onToggleGyro={setGyroEnabled}
-            calibrationTrigger={calibrationTrigger}
-            onCalibrateGyro={() => setCalibrationTrigger((c) => c + 1)}
-            onSyncFacelets={handleSyncFacelets}
-            plan={guidePlan}
-            stepTracker={guideStepTracker}
-            isScrambling={guideIsScrambling}
-            scrambleTracker={guideScrambleTracker}
-            activeYRot={activeGuideYRot}
-            onStartScramble={() => {
-              setGuideFrontYRot(0);
-              const moves = generate_scramble(20);
-              const viewStart = map_gan_state_to_view(latestRef.current.facelets, 0);
-              setGuideScrambleTracker(createTracker(moves, viewStart));
-              setGuideIsScrambling(true);
-            }}
-            onFinishScrambleToGuide={() => {
-              setGuideIsScrambling(false);
-              recomputeGuide(latestRef.current.facelets, latestRef.current.guideFrontYRot);
-            }}
-            onApplyVirtualScramble={() => {
-              if (bt.connected) return;
-              const userMoves = latestRef.current.guideScrambleTracker.targetMoves;
-              const ganMoves = userMoves.map((m) => map_view_move_to_gan(m, 0));
-              const scrambled = apply_moves(solved_facelets(), ganMoves.join(' '));
-              setFacelets(scrambled);
-              setGuideFrontYRot(0);
-              setGuideIsScrambling(false);
-              recomputeGuide(scrambled, 0);
-            }}
-            onRecompute={() => recomputeGuide(latestRef.current.facelets, latestRef.current.guideFrontYRot)}
-            onResetSolved={handleResetSolved}
-            onVirtualGuideMove={(viewMv) => {
-              const ganMv = map_view_move_to_gan(viewMv, activeGuideYRot);
-              handleIncomingMove(ganMv);
-            }}
-          />
-        )}
+        <Suspense fallback={<div className="card muted mono" style={{ padding: 24 }}>画面を読み込み中...</div>}>
+          {tab === 'guide' && (
+            <GuideView
+              facelets={facelets}
+              lastAnimatedMove={lastAnimatedMove}
+              bt={bt}
+              gyroEnabled={gyroEnabled}
+              onToggleGyro={setGyroEnabled}
+              calibrationTrigger={calibrationTrigger}
+              onCalibrateGyro={() => setCalibrationTrigger((c) => c + 1)}
+              onSyncFacelets={handleSyncFacelets}
+              plan={guidePlan}
+              stepTracker={guideStepTracker}
+              isScrambling={guideIsScrambling}
+              scrambleTracker={guideScrambleTracker}
+              activeYRot={activeGuideYRot}
+              onStartScramble={() => {
+                setGuideFrontYRot(0);
+                const moves = generate_scramble(20);
+                const viewStart = map_gan_state_to_view(latestRef.current.facelets, 0);
+                setGuideScrambleTracker(createTracker(moves, viewStart));
+                setGuideIsScrambling(true);
+              }}
+              onFinishScrambleToGuide={() => {
+                setGuideIsScrambling(false);
+                recomputeGuide(latestRef.current.facelets, latestRef.current.guideFrontYRot);
+              }}
+              onApplyVirtualScramble={() => {
+                if (bt.connected) return;
+                const userMoves = latestRef.current.guideScrambleTracker.targetMoves;
+                const ganMoves = userMoves.map((m) => map_view_move_to_gan(m, 0));
+                const scrambled = apply_moves(solved_facelets(), ganMoves.join(' '));
+                latestRef.current.facelets = scrambled;
+                setFacelets(scrambled);
+                setGuideFrontYRot(0);
+                setGuideIsScrambling(false);
+                recomputeGuide(scrambled, 0);
+              }}
+              onRecompute={() => recomputeGuide(latestRef.current.facelets, latestRef.current.guideFrontYRot)}
+              onResetSolved={handleResetSolved}
+              onVirtualGuideMove={(viewMv) => {
+                const ganMv = map_view_move_to_gan(viewMv, activeGuideYRot);
+                handleIncomingMove(ganMv);
+              }}
+            />
+          )}
 
-        {tab === 'drills' && (
-          <DrillView
-            algorithms={algorithms}
-            selectedCategory={drillCategory}
-            onSelectCategory={(cat) => {
-              setDrillCategory(cat);
-              const first = algorithms.find((a) => a.category === cat);
-              if (first) {
-                setSelectedAlg(first);
-                resetDrillFor(first, drillMode, latestRef.current.facelets);
-              }
-            }}
-            selectedAlg={selectedAlg}
-            onSelectAlg={(alg) => {
-              setSelectedAlg(alg);
-              setDrillCategory(alg.category);
-              resetDrillFor(alg, drillMode, latestRef.current.facelets);
-            }}
-            mode={drillMode}
-            onModeChange={(m) => {
-              setDrillMode(m);
-              resetDrillFor(selectedAlg, m, latestRef.current.facelets);
-            }}
-            phase={drillPhase}
-            setupTracker={drillSetupTracker}
-            execTracker={drillExecTracker}
-            elapsedMs={drillElapsedMs}
-            mistakes={drillMistakes}
-            autoRandom={drillAutoRandom}
-            onAutoRandomChange={setDrillAutoRandom}
-            onPickRandom={() => {
-              const pool = algorithms.filter((a) => a.category === drillCategory && a.id !== selectedAlg.id);
-              const chosen = pool[Math.floor(Math.random() * pool.length)] || selectedAlg;
-              setSelectedAlg(chosen);
-              resetDrillFor(chosen, drillMode, latestRef.current.facelets);
-            }}
-            onResetDrill={() => resetDrillFor(selectedAlg, drillMode, latestRef.current.facelets)}
-            attempts={drillAttempts}
-            facelets={facelets}
-            lastAnimatedMove={lastAnimatedMove}
-            bt={bt}
-            gyroEnabled={gyroEnabled}
-            calibrationTrigger={calibrationTrigger}
-            onVirtualMove={handleIncomingMove}
-          />
-        )}
+          {tab === 'drills' && (
+            <DrillView
+              algorithms={algorithms}
+              selectedCategory={drillCategory}
+              onSelectCategory={(cat) => {
+                setDrillCategory(cat);
+                const first = algorithms.find((a) => a.category === cat);
+                if (first) {
+                  setSelectedAlg(first);
+                  resetDrillFor(first, drillMode, latestRef.current.facelets);
+                }
+              }}
+              selectedAlg={selectedAlg}
+              onSelectAlg={(alg) => {
+                setSelectedAlg(alg);
+                setDrillCategory(alg.category);
+                resetDrillFor(alg, drillMode, latestRef.current.facelets);
+              }}
+              mode={drillMode}
+              onModeChange={(m) => {
+                setDrillMode(m);
+                resetDrillFor(selectedAlg, m, latestRef.current.facelets);
+              }}
+              phase={drillPhase}
+              setupTracker={drillSetupTracker}
+              execTracker={drillExecTracker}
+              elapsedMs={drillElapsedMs}
+              drillStartPerfMs={drillStartPerfMs}
+              mistakes={drillMistakes}
+              autoRandom={drillAutoRandom}
+              onAutoRandomChange={setDrillAutoRandom}
+              onPickRandom={() => {
+                const pool = algorithms.filter((a) => a.category === drillCategory && a.id !== selectedAlg.id);
+                const chosen = pool[Math.floor(Math.random() * pool.length)] || selectedAlg;
+                setSelectedAlg(chosen);
+                resetDrillFor(chosen, drillMode, latestRef.current.facelets);
+              }}
+              onResetDrill={() => resetDrillFor(selectedAlg, drillMode, latestRef.current.facelets)}
+              attempts={drillAttempts}
+              facelets={facelets}
+              lastAnimatedMove={lastAnimatedMove}
+              bt={bt}
+              gyroEnabled={gyroEnabled}
+              calibrationTrigger={calibrationTrigger}
+              onVirtualMove={handleIncomingMove}
+            />
+          )}
 
-        {tab === 'stats' && (
-          <StatsView
-            solves={solves}
-            onDeleteSolve={(id) => {
-              setSolves((prev) => {
-                const next = prev.filter((s) => s.id !== id);
-                saveSolves(next);
-                return next;
-              });
-            }}
-            onClearAll={() => {
-              setSolves([]);
-              saveSolves([]);
-              setLastSolve(null);
-            }}
-          />
-        )}
+          {tab === 'stats' && (
+            <StatsView
+              solves={solves}
+              onDeleteSolve={(id) => {
+                setSolves((prev) => {
+                  const next = prev.filter((s) => s.id !== id);
+                  saveSolves(next);
+                  return next;
+                });
+              }}
+              onClearAll={() => {
+                setSolves([]);
+                saveSolves([]);
+                setLastSolve(null);
+              }}
+            />
+          )}
 
-        {tab === 'device' && (
-          <DeviceView
-            bt={bt}
-            onConnect={handleConnect}
-            onConnectAllDevices={handleConnectAllDevices}
-            onDisconnect={() => ganBluetooth.disconnect()}
-            onEditMac={handleEditMac}
-            onSyncFacelets={handleSyncFacelets}
-            onResetSolved={handleResetSolved}
-            onCalibrateGyro={() => setCalibrationTrigger((c) => c + 1)}
-            onVirtualMove={handleIncomingMove}
-          />
-        )}
+          {tab === 'device' && (
+            <DeviceView
+              bt={bt}
+              onConnect={handleConnect}
+              onConnectAllDevices={handleConnectAllDevices}
+              onDisconnect={() => ganBluetooth.disconnect()}
+              onEditMac={handleEditMac}
+              onSyncFacelets={handleSyncFacelets}
+              onResetSolved={handleResetSolved}
+              onCalibrateGyro={() => setCalibrationTrigger((c) => c + 1)}
+              onVirtualMove={handleIncomingMove}
+            />
+          )}
+        </Suspense>
       </main>
 
       <MacAddressDialog
