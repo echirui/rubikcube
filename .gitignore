@@ -1,0 +1,16 @@
+# macOS
+.DS_Store
+
+# Swift / Xcode build artifacts (also excludes personal Apple Team ID in generated .swiftpm)
+.build/
+.swiftpm/
+build/
+
+# Web / Node / Vite
+web/node_modules/
+web/dist/
+web/src/wasm/pkg/
+*.tsbuildinfo
+
+# Rust / Cargo
+web/cube-wasm/target/
